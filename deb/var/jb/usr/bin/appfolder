@@ -1,0 +1,260 @@
+#!/bin/sh
+# appfolder - add the two Files app keys to ONE installed app's Info.plist.
+#
+# Usage:
+#   appfolder <AppName>        (example: appfolder Netcap)
+#   APPFOLDER_APP=Netcap appfolder
+#   APP=Netcap in /var/jb/etc/appfolder.conf, then: appfolder
+#
+# Supported app locations:
+#   /var/jb/Applications  (rootless, preferred)
+#   /Applications         (rootful)
+#
+# It backs up Info.plist to Info.plist.bak (once) and changes only:
+#   UIFileSharingEnabled = true
+#   LSSupportsOpeningDocumentsInPlace = true
+# It uses PlistBuddy when present, else the bundled Python helper.
+# It never stops or restarts any app.
+set -u
+
+CONF_DEFAULT=/var/jb/etc/appfolder.conf
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'appfolder: %s\n' "$*" >&2; exit 1; }
+
+read_conf_app() {
+  conf="${APPFOLDER_CONF:-$CONF_DEFAULT}"
+  if [ ! -f "$conf" ] && [ -f /etc/appfolder.conf ]; then
+    conf=/etc/appfolder.conf
+  fi
+  [ -f "$conf" ] || return 0
+  sed -n 's/^[[:space:]]*APP[[:space:]]*=[[:space:]]*//p' "$conf" | tail -n 1 | tr -d '\r' | sed 's/[[:space:]]*$//'
+}
+
+find_plistbuddy() {
+  if [ -n "${APPFOLDER_PLISTBUDDY:-}" ]; then
+    if [ "$APPFOLDER_PLISTBUDDY" = "none" ]; then
+      return 1
+    fi
+    [ -x "$APPFOLDER_PLISTBUDDY" ] || return 1
+    printf '%s\n' "$APPFOLDER_PLISTBUDDY"
+    return 0
+  fi
+  for p in /var/jb/usr/libexec/PlistBuddy /usr/libexec/PlistBuddy /var/jb/usr/bin/PlistBuddy /usr/bin/PlistBuddy; do
+    if [ -x "$p" ]; then
+      printf '%s\n' "$p"
+      return 0
+    fi
+  done
+  return 1
+}
+
+find_python() {
+  if [ -n "${APPFOLDER_PYTHON:-}" ]; then
+    if [ -x "$APPFOLDER_PYTHON" ]; then
+      printf '%s\n' "$APPFOLDER_PYTHON"
+      return 0
+    fi
+    return 1
+  fi
+  for p in /var/jb/usr/bin/python3 /usr/bin/python3; do
+    if [ -x "$p" ]; then
+      printf '%s\n' "$p"
+      return 0
+    fi
+  done
+  command -v python3 2>/dev/null || return 1
+}
+
+find_helper() {
+  if [ -n "${APPFOLDER_HELPER:-}" ] && [ -f "$APPFOLDER_HELPER" ]; then
+    printf '%s\n' "$APPFOLDER_HELPER"
+    return 0
+  fi
+  self_dir=$(dirname "$0")
+  for p in /var/jb/usr/lib/appfolder/plist_edit.py /usr/lib/appfolder/plist_edit.py "$self_dir/../lib/appfolder/plist_edit.py"; do
+    if [ -f "$p" ]; then
+      printf '%s\n' "$p"
+      return 0
+    fi
+  done
+  return 1
+}
+
+set_key_plistbuddy() {
+  pb="$1"
+  pl="$2"
+  key="$3"
+  if "$pb" -c "Print :$key" "$pl" >/dev/null 2>&1; then
+    "$pb" -c "Set :$key true" "$pl"
+  else
+    "$pb" -c "Add :$key bool true" "$pl"
+  fi
+}
+
+verify_keys() {
+  pl="$1"
+  pb="$2"
+  py="$3"
+  if [ -n "$pb" ]; then
+    a=$("$pb" -c "Print :UIFileSharingEnabled" "$pl" 2>/dev/null | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+    b=$("$pb" -c "Print :LSSupportsOpeningDocumentsInPlace" "$pl" 2>/dev/null | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+    [ "$a" = "true" ] && [ "$b" = "true" ]
+    return $?
+  fi
+  if [ -n "$py" ]; then
+    "$py" - "$pl" <<'PYEOF'
+import plistlib, sys
+p = plistlib.load(open(sys.argv[1], "rb"))
+ok = p.get("UIFileSharingEnabled") is True and p.get("LSSupportsOpeningDocumentsInPlace") is True
+sys.exit(0 if ok else 1)
+PYEOF
+    return $?
+  fi
+  return 1
+}
+
+TARGET="${1:-}"
+if [ -z "$TARGET" ]; then
+  TARGET="${APPFOLDER_APP:-}"
+fi
+if [ -z "$TARGET" ]; then
+  TARGET="$(read_conf_app)"
+fi
+
+ROOTS="${APPFOLDER_APP_PATHS:-/var/jb/Applications:/Applications}"
+
+list_apps() {
+  OLD_IFS=$IFS
+  IFS=:
+  for root in $ROOTS; do
+    IFS=$OLD_IFS
+    if [ -d "$root" ]; then
+      for d in "$root"/*.app; do
+        if [ -d "$d" ] && [ -f "$d/Info.plist" ]; then
+          say "  $(basename "$d" .app)   ($d)"
+        fi
+      done
+    fi
+    IFS=:
+  done
+  IFS=$OLD_IFS
+}
+
+if [ -z "$TARGET" ]; then
+  say "Usage: appfolder <AppName>"
+  say "Example: appfolder Netcap"
+  say "Or set APP=<AppName> in /var/jb/etc/appfolder.conf and run: appfolder"
+  say "Installed apps found:"
+  list_apps
+  exit 2
+fi
+
+APP_DIR=""
+case "$TARGET" in
+  */*)
+    case "$TARGET" in
+      /*) if [ -f "$TARGET/Info.plist" ]; then APP_DIR="$TARGET"; fi ;;
+      *) die "give an app name (for example Netcap) or a full path to a .app folder." ;;
+    esac
+    ;;
+  *)
+    OLD_IFS=$IFS
+    IFS=:
+    for root in $ROOTS; do
+      IFS=$OLD_IFS
+      [ -d "$root" ] || { IFS=:; continue; }
+      case "$TARGET" in
+        *.app)
+          cand="$root/$TARGET"
+          ;;
+        *)
+          cand="$root/$TARGET.app"
+          if [ ! -f "$cand/Info.plist" ]; then
+            cand="$root/$TARGET"
+          fi
+          ;;
+      esac
+      if [ -f "$cand/Info.plist" ]; then
+        APP_DIR="$cand"
+        break
+      fi
+      IFS=:
+    done
+    IFS=$OLD_IFS
+    ;;
+esac
+
+if [ -z "$APP_DIR" ]; then
+  printf 'appfolder: app "%s" not found in %s\n' "$TARGET" "$ROOTS" >&2
+  printf 'Installed apps found:\n' >&2
+  list_apps >&2
+  exit 1
+fi
+
+PLIST="$APP_DIR/Info.plist"
+BAK="$PLIST.bak"
+APP_LABEL=$(basename "$APP_DIR" .app)
+
+if [ ! -f "$BAK" ]; then
+  if ! cp -p "$PLIST" "$BAK" 2>/dev/null; then
+    die "cannot write in $APP_DIR. This only works on a jailbroken device with write access to the app bundle."
+  fi
+  say "Backup: $BAK"
+else
+  say "Backup already exists, kept: $BAK"
+fi
+
+PB="$(find_plistbuddy 2>/dev/null || true)"
+PY="$(find_python 2>/dev/null || true)"
+HELPER="$(find_helper 2>/dev/null || true)"
+METHOD=""
+
+if [ -n "$PB" ]; then
+  if set_key_plistbuddy "$PB" "$PLIST" UIFileSharingEnabled >/dev/null 2>&1 && \
+     set_key_plistbuddy "$PB" "$PLIST" LSSupportsOpeningDocumentsInPlace >/dev/null 2>&1; then
+    METHOD="PlistBuddy ($PB)"
+  else
+    say "PlistBuddy failed, using the Python helper instead."
+  fi
+fi
+
+if [ -z "$METHOD" ]; then
+  if [ -z "$PY" ]; then
+    die "PlistBuddy and python3 are both missing. Install PlistBuddy or python3 and run again."
+  fi
+  if [ -z "$HELPER" ]; then
+    die "helper plist_edit.py is missing. Reinstall the package."
+  fi
+  if ! "$PY" "$HELPER" "$PLIST"; then
+    die "could not update $PLIST"
+  fi
+  METHOD="Python helper ($HELPER)"
+fi
+
+if ! verify_keys "$PLIST" "$PB" "$PY"; then
+  if [ -f "$BAK" ]; then
+    cp -p "$BAK" "$PLIST" 2>/dev/null || true
+  fi
+  die "the new keys did not read back as true. Restored the backup: $BAK"
+fi
+
+say "Patched: $PLIST"
+say "Method: $METHOD"
+say "Changed: UIFileSharingEnabled = true"
+say "Changed: LSSupportsOpeningDocumentsInPlace = true"
+say "Other keys were not changed. Original backup: $BAK"
+
+ACTIVE=0
+if ps -ax 2>/dev/null | grep -F "$APP_DIR/" | grep -v grep >/dev/null 2>&1; then
+  ACTIVE=1
+fi
+
+if [ "$ACTIVE" -eq 1 ]; then
+  say "The app $APP_LABEL looks active. It was not stopped or restarted."
+  say "Quit and relaunch $APP_LABEL to load the new keys."
+else
+  say "Open $APP_LABEL once, then check the Files app under On My iPhone > $APP_LABEL."
+fi
+say "No respring is needed unless the folder still does not show in the Files app."
+say "The folder only has content after the app (or AppFolder.dylib) creates a file in Documents."
