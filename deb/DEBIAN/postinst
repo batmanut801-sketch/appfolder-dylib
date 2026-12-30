@@ -1,0 +1,42 @@
+#!/bin/sh
+# AppFolder postinst.
+# This script never picks an app on its own. It patches a target only when
+# APPFOLDER_APP is set or when APP=<AppName> is set in appfolder.conf.
+set -e
+
+CONF=""
+for c in /var/jb/etc/appfolder.conf /etc/appfolder.conf; do
+  if [ -f "$c" ]; then
+    CONF="$c"
+    break
+  fi
+done
+
+APP="${APPFOLDER_APP:-}"
+if [ -z "$APP" ] && [ -n "$CONF" ]; then
+  APP="$(sed -n 's/^[[:space:]]*APP[[:space:]]*=[[:space:]]*//p' "$CONF" | tail -n 1 | tr -d '\r' | sed 's/[[:space:]]*$//')"
+fi
+
+BIN="${APPFOLDER_BIN:-}"
+if [ -z "$BIN" ]; then
+  for b in /var/jb/usr/bin/appfolder /usr/bin/appfolder; do
+    if [ -x "$b" ]; then
+      BIN="$b"
+      break
+    fi
+  done
+fi
+
+if [ -n "$APP" ] && [ -n "$BIN" ]; then
+  if "$BIN" "$APP"; then
+    exit 0
+  fi
+  echo "AppFolder: could not patch '$APP'. Run 'appfolder <AppName>' to try again."
+  exit 0
+fi
+
+echo "AppFolder installed. This package does not pick an app automatically."
+echo "To add the Files app keys to one installed app, run:"
+echo "  appfolder <AppName>        (example: appfolder Netcap)"
+echo "Or put APP=<AppName> in /var/jb/etc/appfolder.conf and then run 'appfolder'."
+exit 0

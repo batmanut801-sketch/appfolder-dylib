@@ -1,0 +1,9 @@
+Package: com.frank.appfolder
+Name: AppFolder Info.plist Keys
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: Add UIFileSharingEnabled and LSSupportsOpeningDocumentsInPlace to one installed app's Info.plist so its Documents folder shows in the Files app. Run "appfolder <AppName>" after install.
+Maintainer: Frank Contreras <batmanut801@gmail.com>
+Author: Frank Contreras
+Section: Utilities
+Depends: firmware (>= 14.0)
