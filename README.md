@@ -99,7 +99,7 @@ What it does:
 - Saves the original once as `Info.plist.bak`.
 - Sets `UIFileSharingEnabled = true` and
   `LSSupportsOpeningDocumentsInPlace = true`. Other keys are not changed.
-- Uses `PlistBuddy` when present (`/var/jb/usr/libexec/PLISTBUDDY_PLACEHOLDER` or
+- Uses `PlistBuddy` when present (`/var/jb/usr/libexec/PlistBuddy` or
   `/usr/libexec/PlistBuddy`), otherwise the bundled Python helper (`python3`).
 - Does not stop or restart the app. Quit and relaunch the app to load the new
   keys. No respring is needed unless the folder still does not show in Files.
