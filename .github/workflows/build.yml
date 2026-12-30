@@ -1,0 +1,86 @@
+name: Build AppFolder Dylib
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Compile Dylib for iOS (arm64)
+        run: |
+          set -euo pipefail
+          ls -l Sources/AppFolder.m
+          make
+          file build/AppFolder.dylib
+          file build/AppFolder.dylib | grep -q 'Mach-O 64-bit dynamically linked shared library arm64'
+          lipo -info build/AppFolder.dylib
+          echo '--- install name (otool -D) ---'
+          otool -D build/AppFolder.dylib
+          otool -D build/AppFolder.dylib | grep -q '@executable_path/AppFolder.dylib'
+          echo '--- linked libraries (otool -L) ---'
+          otool -L build/AppFolder.dylib
+          echo '--- mach header (otool -hv) ---'
+          otool -hv build/AppFolder.dylib
+          echo '--- LC_BUILD_VERSION (min iOS) ---'
+          otool -l build/AppFolder.dylib | grep -A4 LC_BUILD_VERSION
+          otool -l build/AppFolder.dylib | grep -A4 LC_BUILD_VERSION | grep -q 'minos 15.0'
+          echo '--- constructor and symbols ---'
+          nm build/AppFolder.dylib | grep -i AppFolder
+          nm -u build/AppFolder.dylib | grep -q '_NSLog'
+          echo 'All binary checks passed.'
+
+      - name: Test Info.plist helper script
+        run: |
+          set -euo pipefail
+          python3 - <<'EOF'
+          import plistlib, zipfile
+          with zipfile.ZipFile('test-in.ipa', 'w') as z:
+              z.writestr('Payload/Demo.app/Info.plist', plistlib.dumps({'CFBundleDisplayName': 'Demo', 'CFBundleIdentifier': 'com.example.demo'}))
+              z.writestr('Payload/Demo.app/Demo', b'fake')
+          EOF
+          python3 tools/add_files_keys.py test-in.ipa test-out.ipa
+          python3 - <<'EOF'
+          import plistlib, zipfile
+          with zipfile.ZipFile('test-out.ipa') as z:
+              p = plistlib.loads(z.read('Payload/Demo.app/Info.plist'))
+          assert p['UIFileSharingEnabled'] is True
+          assert p['LSSupportsOpeningDocumentsInPlace'] is True
+          assert p['CFBundleIdentifier'] == 'com.example.demo'
+          print('Info.plist helper OK')
+          EOF
+
+      - name: Upload Compiled Dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: AppFolder-dylib
+          path: build/AppFolder.dylib
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="dylib-${GITHUB_RUN_NUMBER}"
+          NOTES="Unsigned arm64 iOS dylib for AppFolder. Creates the app's Documents folder, a named subfolder and a sample.txt marker, and writes a log. For the folder to show in the Files app, the IPA also needs UIFileSharingEnabled and LSSupportsOpeningDocumentsInPlace in Info.plist (see the README and tools/add_files_keys.py). Built from run ${GITHUB_RUN_NUMBER}."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" build/AppFolder.dylib --clobber
+            gh release edit "$TAG" --title "AppFolder ${TAG}" --notes "$NOTES" --latest
+          else
+            gh release create "$TAG" build/AppFolder.dylib \
+              --title "AppFolder ${TAG}" \
+              --notes "$NOTES" \
+              --latest
+          fi
