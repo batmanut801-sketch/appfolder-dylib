@@ -1,4 +1,4 @@
-name: Build AppFolder Dylib
+name: Build AppFolder Dylib and Deb
 
 on:
   push:
@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  build-dylib:
     runs-on: macos-15-intel
 
     steps:
@@ -68,18 +68,143 @@ jobs:
           name: AppFolder-dylib
           path: build/AppFolder.dylib
 
-      - name: Publish release
+      - name: Publish dylib release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           TAG="dylib-1"
-          NOTES="Unsigned arm64 iOS dylib for AppFolder. Creates the app's Documents folder, a named subfolder and a sample.txt marker, and writes a log. For the folder to show in the Files app, the IPA also needs UIFileSharingEnabled and LSSupportsOpeningDocumentsInPlace in Info.plist (see the README and tools/add_files_keys.py). Built from run ${GITHUB_RUN_NUMBER}."
+          NOTES="Unsigned arm64 iOS dylib for AppFolder. Creates the app's Documents folder, a named subfolder and a sample.txt marker, and writes a log. For the folder to show in the Files app, the IPA also needs UIFileSharingEnabled and LSSupportsOpeningDocumentsInPlace in Info.plist (see the README, tools/add_files_keys.py and the deb release). Built from run ${GITHUB_RUN_NUMBER}."
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" build/AppFolder.dylib --clobber
             gh release edit "$TAG" --title "AppFolder ${TAG}" --notes "$NOTES" --latest
           else
             gh release create "$TAG" build/AppFolder.dylib \
+              --title "AppFolder ${TAG}" \
+              --notes "$NOTES" \
+              --latest
+          fi
+
+  build-deb:
+    runs-on: macos-15-intel
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dpkg-deb
+        run: |
+          set -euo pipefail
+          if ! command -v dpkg-deb >/dev/null 2>&1; then
+            brew install dpkg
+          fi
+          dpkg-deb --version | head -n 1
+
+      - name: Build deb
+        run: |
+          set -euo pipefail
+          PKG="$(awk '/^Package:/ {print $2}' deb/DEBIAN/control | tr -d '\r')"
+          VERSION="$(awk '/^Version:/ {print $2}' deb/DEBIAN/control | tr -d '\r')"
+          ARCH="$(awk '/^Architecture:/ {print $2}' deb/DEBIAN/control | tr -d '\r')"
+          find deb -type f -exec chmod 644 {} +
+          chmod 755 deb/DEBIAN/postinst deb/var/jb/usr/bin/appfolder
+          mkdir -p build
+          OUT="build/${PKG}_${VERSION}_${ARCH}.deb"
+          dpkg-deb --root-owner-group --build deb "$OUT"
+          dpkg-deb --info "$OUT"
+          dpkg-deb --contents "$OUT" | tee build/contents.txt
+          grep -q '^-rwxr-xr-x root/root .* ./var/jb/usr/bin/appfolder$' build/contents.txt
+          grep -q '^-rw-r--r-- root/root .* ./var/jb/etc/appfolder.conf$' build/contents.txt
+          echo "DEB=$OUT" >> "$GITHUB_ENV"
+
+      - name: Test deb (unpack, postinst, backup, only two keys changed)
+        run: |
+          set -euo pipefail
+          T="$(mktemp -d)"
+          dpkg-deb -x "$DEB" "$T/root"
+          dpkg-deb -e "$DEB" "$T/ctrl"
+          test -x "$T/root/var/jb/usr/bin/appfolder"
+          test -x "$T/ctrl/postinst"
+          test -f "$T/root/var/jb/usr/lib/appfolder/plist_edit.py"
+
+          mkdir -p "$T/fake/Applications/Demo.app"
+          python3 - "$T/fake/Applications/Demo.app/Info.plist" <<'EOF'
+          import plistlib, sys
+          plistlib.dump({
+              "CFBundleDisplayName": "Demo",
+              "CFBundleIdentifier": "com.example.demo",
+              "CFBundleShortVersionString": "1.2",
+              "Nested": {"A": 1, "B": ["x", "y"]},
+          }, open(sys.argv[1], "wb"), fmt=plistlib.FMT_BINARY)
+          EOF
+          cp "$T/fake/Applications/Demo.app/Info.plist" "$T/orig.plist"
+          export APPFOLDER_APP_PATHS="$T/fake/Applications"
+          export APPFOLDER_BIN="$T/root/var/jb/usr/bin/appfolder"
+
+          echo '--- postinst with no target must not edit anything ---'
+          "$T/ctrl/postinst" configure
+          cmp "$T/orig.plist" "$T/fake/Applications/Demo.app/Info.plist"
+          test ! -e "$T/fake/Applications/Demo.app/Info.plist.bak"
+
+          echo '--- postinst with APPFOLDER_APP=Demo (PlistBuddy if present) ---'
+          APPFOLDER_APP=Demo "$T/ctrl/postinst" configure
+          test -f "$T/fake/Applications/Demo.app/Info.plist.bak"
+          cmp "$T/orig.plist" "$T/fake/Applications/Demo.app/Info.plist.bak"
+
+          echo '--- appfolder Other with PlistBuddy forced off (Python helper) ---'
+          mkdir -p "$T/fake/Applications/Other.app"
+          cp "$T/orig.plist" "$T/fake/Applications/Other.app/Info.plist"
+          APPFOLDER_PLISTBUDDY=none "$T/root/var/jb/usr/bin/appfolder" Other
+          test -f "$T/fake/Applications/Other.app/Info.plist.bak"
+
+          echo '--- appfolder with unknown app must fail and edit nothing ---'
+          mkdir -p "$T/fake/Applications/Keep.app"
+          cp "$T/orig.plist" "$T/fake/Applications/Keep.app/Info.plist"
+          if "$T/root/var/jb/usr/bin/appfolder" NoSuchApp; then
+            echo 'expected failure for unknown app' >&2
+            exit 1
+          fi
+          cmp "$T/orig.plist" "$T/fake/Applications/Keep.app/Info.plist"
+          test ! -e "$T/fake/Applications/Keep.app/Info.plist.bak"
+
+          echo '--- verify keys and unchanged data ---'
+          python3 - "$T" <<'EOF'
+          import os, plistlib, sys
+          t = sys.argv[1]
+          orig = plistlib.load(open(os.path.join(t, "orig.plist"), "rb"))
+          for app in ("Demo.app", "Other.app"):
+              p = os.path.join(t, "fake", "Applications", app, "Info.plist")
+              new = plistlib.load(open(p, "rb"))
+              assert new["UIFileSharingEnabled"] is True, app
+              assert new["LSSupportsOpeningDocumentsInPlace"] is True, app
+              added = set(new) - set(orig)
+              assert added == {"UIFileSharingEnabled", "LSSupportsOpeningDocumentsInPlace"}, (app, added)
+              for key, value in orig.items():
+                  assert new[key] == value, (app, key)
+              bak = plistlib.load(open(p + ".bak", "rb"))
+              assert bak == orig, app
+              print(app, "OK: only the two keys added, backup matches original")
+          EOF
+          echo 'All deb checks passed.'
+
+      - name: Upload Deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AppFolder-deb
+          path: build/*.deb
+
+      - name: Publish deb release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="deb-1"
+          NOTES="AppFolder Info.plist keys package. Architecture iphoneos-arm64 (rootless, files under /var/jb; the script also checks rootful /Applications). After install run: appfolder <AppName>. The postinst only patches an app when APPFOLDER_APP or APP= in /var/jb/etc/appfolder.conf is set. Backup: Info.plist.bak. Only works on a jailbroken device with write access to the app bundle. Sideloaded IPAs still need tools/add_files_keys.py before signing. Built from run ${GITHUB_RUN_NUMBER}."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DEB" --clobber
+            gh release edit "$TAG" --title "AppFolder ${TAG}" --notes "$NOTES" --latest
+          else
+            gh release create "$TAG" "$DEB" \
               --title "AppFolder ${TAG}" \
               --notes "$NOTES" \
               --latest
