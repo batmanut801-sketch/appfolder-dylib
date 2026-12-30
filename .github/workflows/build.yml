@@ -73,7 +73,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          TAG="dylib-${GITHUB_RUN_NUMBER}"
+          TAG="dylib-1"
           NOTES="Unsigned arm64 iOS dylib for AppFolder. Creates the app's Documents folder, a named subfolder and a sample.txt marker, and writes a log. For the folder to show in the Files app, the IPA also needs UIFileSharingEnabled and LSSupportsOpeningDocumentsInPlace in Info.plist (see the README and tools/add_files_keys.py). Built from run ${GITHUB_RUN_NUMBER}."
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" build/AppFolder.dylib --clobber
