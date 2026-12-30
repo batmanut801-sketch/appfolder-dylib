@@ -206,25 +206,37 @@ xcrun --sdk iphoneos clang -arch arm64 \
   Sources/AppFolder.m -o build/AppFolder.dylib
 ```
 
-The workflow checks the binary with `file`, `lipo`, `otool` and `nm`, tests the
+The dylib job checks the binary with `file`, `lipo`, `otool` and `nm`, tests the
 Info.plist helper script, uploads the artifact `AppFolder-dylib`, and publishes
 the release `dylib-1` with the asset `AppFolder.dylib`. A new run replaces the
 asset on the same release.
 
-The second job (`build-deb`) runs on `macos-15-intel`, installs `dpkg` with
-Homebrew, builds `com.frank.appfolder_1.0.0_iphoneos-arm64.deb` from `deb/`, and
-unpacks it with `dpkg-deb`. It runs the unpacked `postinst` and
-`appfolder` against a fake `/Applications` tree and checks that only the two
-keys changed and that `Info.plist.bak` matches the original. Then it publishes
-the release `deb-1` with the asset
-`com.frank.appfolder_1.0.0_iphoneos-arm64.deb`. A new run replaces the asset on
-the same release.
+The deb jobs:
 
-Local deb build (on Linux or a Mac with `dpkg-deb`):
+- `build-deb` runs on `macos-15-intel`. It builds
+  `com.frank.appfolder_1.0.0_iphoneos-arm64.deb` from `deb/` with
+  `tools/make_deb.py` (Python standard library only, so no `dpkg-deb` or
+  Homebrew is needed. The Homebrew `dpkg` formula has no bottle for x86_64
+  macOS 15 and builds from source, which is slow). It then runs
+  `tools/test_deb.sh` on the runner: the deb is unpacked, the unpacked
+  `postinst` and `appfolder` run against a fake `/Applications` tree with the
+  real macOS `PlistBuddy` and with the Python helper, and the test checks that
+  only the two keys changed, that `Info.plist.bak` matches the original, and
+  that an unknown app or missing target changes nothing.
+- `verify-deb` runs on `ubuntu-latest`. It unpacks the same artifact with the
+  real `dpkg-deb` (`--info`, `--contents`, `-x`, `-e`) and runs the same
+  `tools/test_deb.sh` checks.
+- `publish-deb` publishes the release `deb-1` with the asset
+  `com.frank.appfolder_1.0.0_iphoneos-arm64.deb`. A new run replaces the asset
+  on the same release.
+
+The deb is deterministic (fixed mtimes, root/root owners, md5sums included).
+
+Local deb build and test (needs only Python 3; `dpkg-deb` is optional):
 
 ```sh
-chmod 755 deb/DEBIAN/postinst deb/var/jb/usr/bin/appfolder
-dpkg-deb --root-owner-group --build deb build/com.frank.appfolder_1.0.0_iphoneos-arm64.deb
+python3 tools/make_deb.py build
+sh tools/test_deb.sh build/com.frank.appfolder_1.0.0_iphoneos-arm64.deb
 ```
 
 Local build on a Mac with Xcode:
@@ -240,6 +252,8 @@ make verify  # file, lipo, otool, nm checks
 | --- | --- |
 | `Sources/AppFolder.m` | Constructor, folder and marker creation, logging |
 | `tools/add_files_keys.py` | Adds the two Info.plist keys to an IPA |
+| `tools/make_deb.py` | Builds the `.deb` from `deb/` with Python only |
+| `tools/test_deb.sh` | Tests the `.deb` and postinst against a fake app tree |
 | `Makefile` | Local build and verify targets |
 | `deb/DEBIAN/control` | Deb package metadata (`iphoneos-arm64`) |
 | `deb/DEBIAN/postinst` | Optional patch on install, only with a set target |
